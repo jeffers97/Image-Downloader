@@ -1,141 +1,155 @@
+"""Download the images on a web page."""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+import time
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import unquote, urljoin, urlparse
+
 import requests
 from bs4 import BeautifulSoup
-import os
-import urllib.parse
-import time
-import re
 
-def download_images(url, output_folder='downloaded_images'):
-    """
-    Download all images from a website
-    
-    Args:
-        url: The URL of the website to download images from
-        output_folder: The folder to save images to
-    """
-    # Create output folder if it doesn't exist
-    if not os.path.exists(output_folder):
-        os.makedirs(output_folder)
-        print(f"Created folder: {output_folder}")
-    
-    # Add http scheme if not present
-    if not url.startswith(('http://', 'https://')):
-        url = 'https://' + url
-    
-    # Get base URL for resolving relative links
-    parsed_url = urllib.parse.urlparse(url)
-    base_url = f"{parsed_url.scheme}://{parsed_url.netloc}"
-    
-    # Fetch the webpage
-    print(f"Fetching webpage: {url}")
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
-    }
-    
-    try:
-        response = requests.get(url, headers=headers)
-        response.raise_for_status()  # Raise exception for 4XX/5XX responses
-    except requests.exceptions.RequestException as e:
-        print(f"Failed to fetch the webpage: {e}")
-        return
-    
-    # Parse the HTML
-    soup = BeautifulSoup(response.text, 'html.parser')
-    
-    # Find all image tags
-    img_tags = soup.find_all('img')
-    print(f"Found {len(img_tags)} image tags")
-    
-    # Track downloaded images to avoid duplicates
-    downloaded_files = set()
-    download_count = 0
-    
-    # Download each image
-    for img in img_tags:
-        # Get image URL from src or data-src attribute
-        img_url = img.get('src') or img.get('data-src') or img.get('data-original')
-        
-        if not img_url:
-            continue
-        
-        # Convert relative URL to absolute URL
-        if not img_url.startswith(('http://', 'https://')):
-            if img_url.startswith('//'):
-                img_url = parsed_url.scheme + ':' + img_url
-            elif img_url.startswith('/'):
-                img_url = base_url + img_url
-            else:
-                img_url = urllib.parse.urljoin(url, img_url)
-        
-        # Skip SVG images, base64 encoded images, and empty URLs
-        if 'data:image' in img_url or not img_url or img_url.endswith('.svg'):
-            continue
-        
-        # Special handling for shgcdn.com URLs
-        if 'shgcdn.com' in img_url:
-            # Extract the UUID from the URL
-            uuid_match = re.search(r'([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})', img_url)
-            if uuid_match:
-                filename = f"image_{uuid_match.group(1)}.jpg"
-            else:
-                # Fallback if UUID not found
-                filename = f"image_{hash(img_url) & 0xffffffff}.jpg"
-        else:
-            # Extract filename from URL for non-shgcdn URLs
-            filename = os.path.basename(urllib.parse.urlparse(img_url).path)
-            
-            # Clean up filename and ensure it has an extension
-            filename = re.sub(r'[^\w\-_.]', '_', filename)
-            if not os.path.splitext(filename)[1]:
-                # If no extension, add .jpg as default
-                filename += '.jpg'
-        
-        # Ensure unique filenames
-        base_name, ext = os.path.splitext(filename)
-        counter = 1
-        while filename in downloaded_files:
-            filename = f"{base_name}_{counter}{ext}"
-            counter += 1
-        
-        downloaded_files.add(filename)
-        output_path = os.path.join(output_folder, filename)
-        
-        # Download the image
+HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; image-downloader)"}
+TIMEOUT = 20
+# Lazy-loading pages put the real address in a data attribute.
+SOURCE_ATTRIBUTES = ("data-src", "data-original", "src")
+EXTENSIONS = {
+    "image/avif": ".avif",
+    "image/bmp": ".bmp",
+    "image/gif": ".gif",
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/svg+xml": ".svg",
+    "image/webp": ".webp",
+}
+UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
+GENERIC_NAMES = {"", "image", "img", "picture"}
+
+
+@dataclass(frozen=True)
+class PageImage:
+    url: str
+    name: str  # file name without an extension
+
+
+def clean_name(text: str) -> str:
+    """Reduce text to a short, safe file name."""
+    return re.sub(r"[^\w-]+", "_", text).strip("_")[:80]
+
+
+def name_image(url: str, description: str) -> str:
+    """Name an image from its URL, or its description if the URL is no help."""
+    path = unquote(urlparse(url).path)
+    name = clean_name(Path(path).stem)
+    uuid = UUID.search(path)
+    if uuid or name.lower() in GENERIC_NAMES:
+        described = clean_name(description)[:40] or "image"
+        return f"{described}_{uuid.group()[-8:]}" if uuid else described
+    return name
+
+
+def find_images(html: str, page_url: str) -> list[PageImage]:
+    """Return each distinct image on the page, in order."""
+    soup = BeautifulSoup(html, "html.parser")
+    base = soup.find("base", href=True)
+    base_url = urljoin(page_url, base["href"]) if base else page_url
+
+    images: dict[str, PageImage] = {}
+    for tag in soup.find_all("img"):
+        for attribute in SOURCE_ATTRIBUTES:
+            url = urljoin(base_url, (tag.get(attribute) or "").strip())
+            if tag.get(attribute) and urlparse(url).scheme in ("http", "https"):
+                description = tag.get("alt") or tag.get("title") or ""
+                images.setdefault(url, PageImage(url, name_image(url, description)))
+                break
+    return list(images.values())
+
+
+def group_name(name: str) -> str:
+    """Return the leading word that similar images share, e.g. "shoe" for "shoe_01"."""
+    match = re.match(r"[^\W\d_]{2,}", name)
+    return match.group().lower() if match else "misc"
+
+
+def unused_path(folder: Path, name: str, extension: str) -> Path:
+    """Return a path in folder that does not exist yet."""
+    path = folder / f"{name}{extension}"
+    number = 1
+    while path.exists():
+        path = folder / f"{name}_{number}{extension}"
+        number += 1
+    return path
+
+
+def download_image(session: requests.Session, image: PageImage, folder: Path) -> Path:
+    """Download one image into folder and return where it was saved."""
+    with session.get(image.url, stream=True, timeout=TIMEOUT) as response:
+        response.raise_for_status()
+        content_type = response.headers.get("Content-Type", "").split(";")[0].strip().lower()
+        if not content_type.startswith("image/"):
+            raise ValueError(f"not an image ({content_type or 'unknown type'})")
+
+        extension = EXTENSIONS.get(content_type) or Path(urlparse(image.url).path).suffix or ".img"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = unused_path(folder, image.name, extension)
         try:
-            print(f"Downloading: {img_url}")
-            img_response = requests.get(img_url, headers=headers, stream=True, timeout=10)
-            img_response.raise_for_status()
-            
-            # Check if the content type is an image
-            content_type = img_response.headers.get('Content-Type', '')
-            if not content_type.startswith('image/'):
-                print(f"Skipping non-image content: {content_type}")
-                continue
-                
-            # Save the image
-            with open(output_path, 'wb') as out_file:
-                for chunk in img_response.iter_content(chunk_size=8192):
-                    out_file.write(chunk)
-            
-            download_count += 1
-            print(f"Saved to: {output_path}")
-            
-            # Small delay to be nice to the server
-            time.sleep(0.5)
-            
-        except Exception as e:
-            print(f"Failed to download {img_url}: {e}")
-    
-    print(f"\nDownload complete! Downloaded {download_count} images to {output_folder}")
+            with path.open("wb") as file:
+                for chunk in response.iter_content(chunk_size=65536):
+                    file.write(chunk)
+        except BaseException:
+            path.unlink(missing_ok=True)  # don't leave a partial file behind
+            raise
+    return path
+
+
+def download_page(url: str, output: Path, organize: bool = False, delay: float = 0.5) -> tuple[int, int]:
+    """Download every image on a page. Return (saved, failed)."""
+    saved = failed = 0
+    with requests.Session() as session:
+        session.headers.update(HEADERS)
+        response = session.get(url, timeout=TIMEOUT)
+        response.raise_for_status()
+        images = find_images(response.text, response.url)
+        print(f"Found {len(images)} images")
+
+        groups = Counter(group_name(image.name) for image in images)
+        for index, image in enumerate(images):
+            if index:
+                time.sleep(delay)  # be polite to the server
+            group = group_name(image.name)
+            folder = output / group if organize and groups[group] > 1 else output
+            try:
+                path = download_image(session, image, folder)
+            except (requests.RequestException, OSError, ValueError) as error:
+                print(f"Failed {image.url}: {error}", file=sys.stderr)
+                failed += 1
+            else:
+                print(f"Saved {path}")
+                saved += 1
+    return saved, failed
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("url", help="web page to download images from")
+    parser.add_argument("-o", "--output", type=Path, default=Path("downloaded_images"), help="output folder (default: downloaded_images)")
+    parser.add_argument("--organize", action="store_true", help="put images with similar names in subfolders")
+    args = parser.parse_args(argv)
+
+    url = args.url if re.match(r"https?://", args.url, re.IGNORECASE) else f"https://{args.url}"
+    try:
+        saved, failed = download_page(url, args.output, args.organize)
+    except requests.RequestException as error:
+        print(f"Could not open the page: {error}", file=sys.stderr)
+        return 1
+    print(f"Done: {saved} saved, {failed} failed")
+    return 1 if failed else 0
+
 
 if __name__ == "__main__":
-    # Get the website URL from user input
-    website_url = input("Enter the website URL to download images from: ")
-    
-    # Get optional custom output folder
-    output_folder = input("Enter output folder name (or press Enter for default 'downloaded_images'): ")
-    if not output_folder:
-        output_folder = 'downloaded_images'
-    
-    # Download images
-    download_images(website_url, output_folder)
+    sys.exit(main())
